@@ -1,0 +1,130 @@
+package com.example.client.modules; // <-- поменяй package под свой клиент
+
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.entity.ItemEntity;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.registry.Registries;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+
+import java.util.List;
+
+/**
+ * AimItems — наводит камеру на ценный дроп (тотем, элитры и т.п.) в радиусе 1-5 блоков.
+ * Fabric 1.21.11, Yarn mappings.
+ *
+ * Использование в своём клиенте:
+ *   - создать один экземпляр AimItems;
+ *   - в конце клиентского тика (ClientTickEvents.END_CLIENT_TICK) вызывать aimItems.tick(client),
+ *     если модуль включён;
+ *   - range (1..5) и target — настройки, переключай из своего GUI.
+ */
+public final class AimItems {
+    public enum Target {
+        TOTEM_ELYTRA, // тотем и элитры одновременно
+        TOTEM,        // только тотем
+        ELYTRA,       // только элитры
+        ALL           // весь ценный лут
+    }
+
+    public boolean enabled = false;
+    public Target target = Target.TOTEM_ELYTRA;
+    public double range = 3.0; // блоков, допустимо 1..5
+
+    private static final float AIM_FACTOR = 0.7f;  // жёсткость доворота за тик
+    private static final float SNAP_ANGLE = 1.8f;  // меньше этого угла — точный довод без дрожи
+
+    public void tick(MinecraftClient client) {
+        if (!enabled || client == null || client.player == null || client.world == null) return;
+
+        ClientPlayerEntity player = client.player;
+        ClientWorld world = client.world;
+        double r = MathHelper.clamp((float) range, 1.0f, 5.0f);
+
+        Vec3d eye = player.getEyePos();
+        Box box = player.getBoundingBox().expand(r);
+        List<ItemEntity> items = world.getEntitiesByClass(ItemEntity.class, box, entity -> true);
+
+        ItemEntity best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (ItemEntity entity : items) {
+            if (!matches(entity.getStack(), target)) continue;
+            double dist = eye.squaredDistanceTo(entity.getBoundingBox().getCenter());
+            if (dist > r * r) continue;
+            double score = dist / Math.max(1.0, valueOf(entity.getStack()));
+            if (score < bestScore) {
+                bestScore = score;
+                best = entity;
+            }
+        }
+        if (best == null) return;
+
+        Vec3d aim = best.getBoundingBox().getCenter();
+        double dx = aim.x - eye.x;
+        double dy = aim.y - eye.y;
+        double dz = aim.z - eye.z;
+        double horizontal = Math.sqrt(dx * dx + dz * dz);
+
+        float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        float targetPitch = (float) (-Math.toDegrees(Math.atan2(dy, horizontal)));
+
+        float deltaYaw = MathHelper.wrapDegrees(targetYaw - player.getYaw());
+        float deltaPitch = targetPitch - player.getPitch();
+        float error = Math.max(Math.abs(deltaYaw), Math.abs(deltaPitch));
+
+        // Почти на цели — доводим точно, чтобы не было микродрожи.
+        if (error <= SNAP_ANGLE) {
+            player.setYaw(targetYaw);
+            player.setPitch(MathHelper.clamp(targetPitch, -90.0f, 90.0f));
+            return;
+        }
+
+        // Жёсткий плавный доворот по кратчайшей дуге.
+        player.setYaw(player.getYaw() + deltaYaw * AIM_FACTOR);
+        player.setPitch(MathHelper.clamp(player.getPitch() + deltaPitch * AIM_FACTOR, -90.0f, 90.0f));
+    }
+
+    private static boolean matches(ItemStack stack, Target target) {
+        if (stack == null || stack.isEmpty()) return false;
+        Item item = stack.getItem();
+        return switch (target) {
+            case TOTEM -> item == Items.TOTEM_OF_UNDYING;
+            case ELYTRA -> item == Items.ELYTRA;
+            case TOTEM_ELYTRA -> item == Items.TOTEM_OF_UNDYING || item == Items.ELYTRA;
+            case ALL -> valueOf(stack) > 0.0;
+        };
+    }
+
+    /** Ценность предмета для приоритета (0 — не интересен). */
+    public static double valueOf(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return 0.0;
+        Item item = stack.getItem();
+        if (item == Items.TOTEM_OF_UNDYING) return 12.0;
+        if (item == Items.ELYTRA) return 11.0;
+        if (item == Items.ENCHANTED_GOLDEN_APPLE) return 10.0;
+        if (item == Items.END_CRYSTAL) return 9.0;
+        if (item == Items.NETHERITE_INGOT || item == Items.NETHERITE_BLOCK || item == Items.ANCIENT_DEBRIS) return 8.0;
+        if (item == Items.ENCHANTED_BOOK) return 8.0;
+        if (item == Items.NETHER_STAR || item == Items.DRAGON_EGG || item == Items.HEART_OF_THE_SEA) return 8.0;
+        if (item == Items.TRIDENT) return 7.0;
+        if (item == Items.DIAMOND_BLOCK || item == Items.EMERALD_BLOCK || item == Items.GOLD_BLOCK) return 6.0;
+        if (item == Items.DIAMOND || item == Items.EMERALD) return 5.0;
+        if (item == Items.GOLDEN_APPLE || item == Items.ENDER_PEARL || item == Items.EXPERIENCE_BOTTLE
+                || item == Items.ENDER_CHEST || item == Items.CRYING_OBSIDIAN || item == Items.OBSIDIAN) return 4.0;
+        if (item == Items.NETHERITE_SWORD || item == Items.NETHERITE_PICKAXE || item == Items.NETHERITE_AXE
+                || item == Items.NETHERITE_HELMET || item == Items.NETHERITE_CHESTPLATE
+                || item == Items.NETHERITE_LEGGINGS || item == Items.NETHERITE_BOOTS) return 7.0;
+        if (item == Items.DIAMOND_SWORD || item == Items.DIAMOND_PICKAXE || item == Items.DIAMOND_CHESTPLATE
+                || item == Items.DIAMOND_HELMET || item == Items.DIAMOND_LEGGINGS || item == Items.DIAMOND_BOOTS) return 4.0;
+        String path = Registries.ITEM.getId(item).getPath();
+        if (path.endsWith("shulker_box")) return 6.0;
+        if (path.contains("ancient_debris") || path.equals("netherite_scrap")) return 6.0;
+        if (path.endsWith("_helmet") || path.endsWith("_chestplate") || path.endsWith("_leggings") || path.endsWith("_boots")) return 2.0;
+        return 0.0;
+    }
+}
