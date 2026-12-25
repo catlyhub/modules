@@ -1,0 +1,610 @@
+package com.example.client.modules; // <-- поменяй package под свой клиент
+
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.platform.DepthTestFunction;
+import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gl.RenderPipelines;
+import net.minecraft.client.render.RenderLayer;
+import net.minecraft.client.render.RenderLayers;
+import net.minecraft.client.render.RenderSetup;
+import net.minecraft.client.render.VertexConsumer;
+import net.minecraft.client.util.math.MatrixStack;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.util.math.Vec3d;
+
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * RegionViewer — читает чат-ответ на /rg info (WorldGuard) и красиво рисует границы региона:
+ * светящаяся рамка (ядро + голубой ореол, перелив цвета по расстоянию), сплошная сетка по стенам,
+ * светящиеся точки в 8 углах. Только в радиусе от камеры, сквозь блоки, с пульсом.
+ * Fabric 1.21.11, Yarn mappings, Java 21.
+ *
+ * Подключение в свой клиент:
+ *   1) при инициализации клиента вызвать RegionViewer.init();      // регистрирует свой RenderPipeline без depth-теста
+ *   2) каждый клиентский тик вызывать RegionViewer.tick();          // сброс при смене мира, чистка парсера
+ *   3) в хуке входящего чата (GameMessageS2CPacket / ProfilelessChatMessageS2CPacket — текст сообщения):
+ *          RegionViewer.onChat(text);
+ *   4) в хуке отрисовки мира (WorldRenderEvents.BEFORE_TRANSLUCENT или аналог):
+ *          RegionViewer.onWorldRender(context);
+ *   Настройки — публичные поля ниже (можно привязать к своему GUI).
+ *
+ * Формат ответа сервера, под который настроен парсер:
+ *   Region: name (type=cuboid, priority=0)
+ *   Bounds: (-3313, -64, -2804) -> (-3283, 319, -2775)
+ *   (+ поддерживаются «X: a..b», «Регион/Границы», стрелки -> → => to — – -)
+ */
+public final class RegionViewer {
+    private static final RegionViewer INSTANCE = new RegionViewer();
+
+    /** Включён ли модуль (можно дёргать из GUI). */
+    public boolean enabled = true;
+
+    // ===== Настройки =====
+    public boolean fill = false;            // голубая заливка стен
+    public double fillAlpha = 0.18;         // прозрачность заливки 0.05..0.6
+    public boolean edges = true;            // яркая рамка по 12 рёбрам
+    public boolean grid = true;             // сплошные линии-сетка по стенам
+    public double gridStep = 3.0;           // шаг сетки в блоках 1..8
+    public boolean points = true;           // светящиеся точки в 8 углах
+    public boolean topBottom = true;        // линии/заливка на полу и потолке
+    public boolean defaultY = true;         // если Y не пришёл — брать minY/maxY
+    public double minY = 0.0;               // нижняя граница Y по умолчанию
+    public double maxY = 255.0;             // верхняя граница Y по умолчанию
+    public boolean throughBlocks = true;    // сквозь блоки (поверх всего)
+    public double distance = 6.0;           // радиус отрисовки (блоки) 2..32 — дальше не видно
+    public double fade = 3.0;               // плавность затухания у камеры и края дальности
+    public boolean pulse = true;            // «дыхание» яркости рамки и уголков
+
+    // ===== Константы =====
+    private static final Pattern NAME = Pattern.compile("(?i)(?:регион|region)\\s*[:=]\\s*([A-Za-z0-9_\\-*.]+)");
+    private static final Pattern BOUNDS = Pattern.compile("(?i)(?:bounds|границы)\\s*[:=]\\s*\\(\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*\\)\\s*(?:->|→|=>|to|—|–|-)\\s*\\(\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*\\)");
+    private static final Pattern COORD = Pattern.compile("(?i)(?:^|[^A-Za-z])([XYZ])\\s*[:=]?\\s*(?:от\\s+)?(-?\\d+)\\s*(?:\\.\\.+|до)\\s*(-?\\d+)");
+    private static final double CELL = 1.5;
+
+    private static final int EDGE_NEAR = 0xFFFFFF;   // ядро у камеры — белое
+    private static final int EDGE_FAR = 0x8FDBFF;    // ядро к краю дальности — светло-голубое
+    private static final int GRID_RGB = 0xC4F2FF;    // ядро сетки — почти белое
+    private static final int GRID_ALPHA = 215;
+    private static final int HALO_RGB = 0x3FC8FF;    // ореол свечения
+    private static final int POINT_CORE = 0xFFFFFF;
+    private static final int POINT_HALO = 0x4FC3FF;
+    private static final int FILL_RGB = 0x5CB8FF;
+
+    /** Границы региона (включительно, в блоках). */
+    public static final class Region {
+        public String name = "region";
+        public int minX, maxX, minY, maxY, minZ, maxZ;
+    }
+
+    private Region region;
+    // Незавершённый разбор ответа /rg info
+    private String pName;
+    private Integer pMinX, pMaxX, pMinY, pMaxY, pMinZ, pMaxZ;
+    private long pTime;
+    private ClientWorld lastWorld;
+
+    private static RenderLayer throughLayer;
+
+    private RegionViewer() {
+    }
+
+    /** Вызвать один раз при инициализации клиента. */
+    public static void init() {
+        try {
+            RenderPipeline pipeline = RenderPipelines.register(RenderPipeline.builder(RenderPipelines.POSITION_COLOR_SNIPPET)
+                    .withLocation("pipeline/region_viewer_through")
+                    .withCull(false)
+                    .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
+                    .withDepthWrite(false)
+                    .build());
+            throughLayer = RenderLayer.of("region_viewer_through", RenderSetup.builder(pipeline).translucent().build());
+        } catch (Throwable ignored) {
+            throughLayer = null;
+        }
+    }
+
+    /** Текущий регион (или null). */
+    public static Region getRegion() {
+        return INSTANCE.region;
+    }
+
+    /** Сбросить регион. */
+    public static void clear() {
+        INSTANCE.region = null;
+        INSTANCE.clearPending();
+    }
+
+    /** Вызывать каждый клиентский тик. */
+    public static void tick() {
+        RegionViewer m = INSTANCE;
+        if (m.pTime > 0 && System.currentTimeMillis() - m.pTime > 4000L) {
+            m.clearPending();
+        }
+        ClientWorld world = MinecraftClient.getInstance().world;
+        if (world != m.lastWorld) {
+            m.lastWorld = world;
+            m.region = null;
+            m.clearPending();
+        }
+    }
+
+    /** Вызывать для каждого входящего сообщения чата (текст без форматирования). */
+    public static void onChat(String line) {
+        RegionViewer m = INSTANCE;
+        if (!m.enabled || line == null) return;
+        try {
+            m.parse(line);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /** Вызывать в мировом рендер-хуке (например, WorldRenderEvents.BEFORE_TRANSLUCENT). */
+    public static void onWorldRender(WorldRenderContext ctx) {
+        RegionViewer m = INSTANCE;
+        if (!m.enabled || m.region == null) return;
+        try {
+            m.draw(ctx);
+        } catch (Throwable t) {
+            m.enabled = false;
+        }
+    }
+
+    private void clearPending() {
+        pName = null;
+        pMinX = pMaxX = pMinY = pMaxY = pMinZ = pMaxZ = null;
+        pTime = 0;
+    }
+
+    // ---------- Разбор чата ----------
+
+    private void parse(String line) {
+        Matcher nm = NAME.matcher(line);
+        if (nm.find()) {
+            if (pMinX != null || pMinZ != null) {
+                pMinX = pMaxX = pMinY = pMaxY = pMinZ = pMaxZ = null;
+            }
+            pName = nm.group(1);
+        }
+
+        // Формат WorldGuard: Bounds: (x1, y1, z1) -> (x2, y2, z2)
+        Matcher bm = BOUNDS.matcher(line);
+        if (bm.find()) {
+            int xa = Integer.parseInt(bm.group(1)), ya = Integer.parseInt(bm.group(2)), za = Integer.parseInt(bm.group(3));
+            int xb = Integer.parseInt(bm.group(4)), yb = Integer.parseInt(bm.group(5)), zb = Integer.parseInt(bm.group(6));
+            if (sane(xa, ya, za) && sane(xb, yb, zb)) {
+                pMinX = Math.min(xa, xb);
+                pMaxX = Math.max(xa, xb);
+                pMinY = Math.min(ya, yb);
+                pMaxY = Math.max(ya, yb);
+                pMinZ = Math.min(za, zb);
+                pMaxZ = Math.max(za, zb);
+                pTime = System.currentTimeMillis();
+                complete();
+            }
+            return;
+        }
+
+        boolean any = false;
+        Matcher cm = COORD.matcher(line);
+        while (cm.find()) {
+            char axis = Character.toUpperCase(cm.group(1).charAt(0));
+            int a = Integer.parseInt(cm.group(2));
+            int b = Integer.parseInt(cm.group(3));
+            if (a > b) {
+                int t = a;
+                a = b;
+                b = t;
+            }
+            switch (axis) {
+                case 'X' -> {
+                    pMinX = a;
+                    pMaxX = b;
+                }
+                case 'Y' -> {
+                    pMinY = a;
+                    pMaxY = b;
+                }
+                case 'Z' -> {
+                    pMinZ = a;
+                    pMaxZ = b;
+                }
+                default -> {
+                }
+            }
+            any = true;
+        }
+        if (!any) return;
+        pTime = System.currentTimeMillis();
+
+        if (pMinX != null && pMaxX != null && pMinZ != null && pMaxZ != null) {
+            complete();
+        }
+    }
+
+    private static boolean sane(int x, int y, int z) {
+        return Math.abs(x) < 30_000_000 && Math.abs(z) < 30_000_000 && Math.abs(y) < 4096;
+    }
+
+    private void complete() {
+        Region r = new Region();
+        r.name = pName != null ? pName : "region";
+        r.minX = pMinX;
+        r.maxX = pMaxX;
+        r.minZ = pMinZ;
+        r.maxZ = pMaxZ;
+        if (pMinY != null && pMaxY != null) {
+            r.minY = pMinY;
+            r.maxY = pMaxY;
+        } else if (defaultY) {
+            r.minY = (int) Math.round(minY);
+            r.maxY = (int) Math.round(maxY);
+        } else {
+            r.minY = 0;
+            r.maxY = 255;
+        }
+        if (r.maxY < r.minY) {
+            int t = r.minY;
+            r.minY = r.maxY;
+            r.maxY = t;
+        }
+        region = r; // новый регион заменяет старый
+        clearPending();
+    }
+
+    // ---------- Отрисовка ----------
+
+    private void draw(WorldRenderContext ctx) {
+        Region r = region;
+        // Fabric: координаты вершин должны быть относительны камере.
+        Vec3d cam = MinecraftClient.getInstance().gameRenderer.getCamera().getCameraPos();
+        ctx.matrices().push();
+        ctx.matrices().translate(-cam.x, -cam.y, -cam.z);
+        try {
+            MatrixStack.Entry entry = ctx.matrices().peek();
+            RenderLayer layer = throughBlocks && throughLayer != null ? throughLayer : RenderLayers.debugQuads();
+            VertexConsumer vc = ctx.consumers().getBuffer(layer);
+
+            double x0 = r.minX, x1 = r.maxX + 1.0;
+            double y0 = r.minY, y1 = r.maxY + 1.0;
+            double z0 = r.minZ, z1 = r.maxZ + 1.0;
+            double cutoff = distance;
+            float fadeD = (float) fade;
+            double time = (System.currentTimeMillis() % 100_000L) / 1000.0;
+            double pulseK = pulse ? 0.82 + 0.18 * Math.sin(time * 2.4) : 1.0;
+
+            if (fill) {
+                int col = fillColor((float) (fillAlpha * (inside(cam, x0, x1, y0, y1, z0, z1) ? 0.55 : 1.0)));
+                wallX(vc, entry, x0, y0, y1, z0, z1, col, cam, cutoff, fadeD);
+                wallX(vc, entry, x1, y0, y1, z0, z1, col, cam, cutoff, fadeD);
+                wallZ(vc, entry, z0, x0, x1, y0, y1, col, cam, cutoff, fadeD);
+                wallZ(vc, entry, z1, x0, x1, y0, y1, col, cam, cutoff, fadeD);
+                if (topBottom) {
+                    planeY(vc, entry, y0, x0, x1, z0, z1, col, cam, cutoff, fadeD);
+                    planeY(vc, entry, y1, x0, x1, z0, z1, col, cam, cutoff, fadeD);
+                }
+            }
+
+            if (edges) {
+                double t = 0.05;
+                edgeSeg(vc, entry, 1, y0, y1, x0, z0, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 1, y0, y1, x1, z0, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 1, y0, y1, x0, z1, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 1, y0, y1, x1, z1, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 0, x0, x1, y1, z0, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 0, x0, x1, y1, z1, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 0, x0, x1, y0, z0, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 0, x0, x1, y0, z1, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 2, z0, z1, x0, y1, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 2, z0, z1, x1, y1, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 2, z0, z1, x0, y0, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+                edgeSeg(vc, entry, 2, z0, z1, x1, y0, cam, cutoff, fadeD, t, 1.0, pulseK, 0, 0, true);
+            }
+
+            if (grid) {
+                drawGrid(vc, entry, x0, x1, y0, y1, z0, z1, cam, cutoff, fadeD, pulseK);
+            }
+
+            if (points) {
+                double ps = 0.105;
+                double hs = 0.27;
+                for (double px : new double[]{x0, x1}) {
+                    for (double py : new double[]{y0, y1}) {
+                        for (double pz : new double[]{z0, z1}) {
+                            double d = dist(px, py, pz, cam);
+                            if (d >= cutoff) continue;
+                            double k = Math.max(0.25, fadeK(d, cutoff, fadeD)) * pulseK;
+                            int aHalo = clampA(135 * k);
+                            int aCore = clampA(255 * Math.min(1.0, k * 1.2));
+                            if (aHalo > 4) {
+                                int ch = (aHalo << 24) | POINT_HALO;
+                                box(vc, entry, px - hs, py - hs, pz - hs, px + hs, py + hs, pz + hs, ch);
+                            }
+                            int cc = (aCore << 24) | POINT_CORE;
+                            box(vc, entry, px - ps, py - ps, pz - ps, px + ps, py + ps, pz + ps, cc);
+                        }
+                    }
+                }
+            }
+        } finally {
+            ctx.matrices().pop();
+        }
+    }
+
+    private static boolean inside(Vec3d cam, double x0, double x1, double y0, double y1, double z0, double z1) {
+        return cam.x > x0 && cam.x < x1 && cam.y > y0 && cam.y < y1 && cam.z > z0 && cam.z < z1;
+    }
+
+    private static int fillColor(float alpha) {
+        int a = Math.max(0, Math.min(255, Math.round(alpha * 255.0f)));
+        return (a << 24) | FILL_RGB;
+    }
+
+    private static int clampA(double v) {
+        return Math.max(0, Math.min(255, (int) Math.round(v)));
+    }
+
+    /** Коэффициент затухания по расстоянию: 0 за пределами дальности, плавно к 1 в середине. */
+    private static double fadeK(double dist, double cutoff, float fade) {
+        if (dist >= cutoff) return 0.0;
+        double near = Math.min(1.0, Math.max(0.04, (dist - 0.5) / Math.max(0.25, fade)));
+        double far = Math.min(1.0, Math.max(0.0, (cutoff - dist) / Math.max(0.25, fade)));
+        return near * far;
+    }
+
+    private static int scaledAlpha(int baseAlpha, double dist, double cutoff, float fade) {
+        return Math.max(0, Math.min(255, (int) Math.round(baseAlpha * fadeK(dist, cutoff, fade))));
+    }
+
+    private static int lerpRgb(int a, int b, double t) {
+        t = Math.max(0.0, Math.min(1.0, t));
+        int ar = (a >> 16) & 0xFF, ag = (a >> 8) & 0xFF, ab = a & 0xFF;
+        int br = (b >> 16) & 0xFF, bg = (b >> 8) & 0xFF, bb = b & 0xFF;
+        int r = (int) Math.round(ar + (br - ar) * t);
+        int g = (int) Math.round(ag + (bg - ag) * t);
+        int bl = (int) Math.round(ab + (bb - ab) * t);
+        return (r << 16) | (g << 8) | bl;
+    }
+
+    private static double dist(double x, double y, double z, Vec3d cam) {
+        double dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+        return Math.sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    // ----- Сетка (сплошные линии только рядом с камерой) -----
+
+    private void drawGrid(VertexConsumer vc, MatrixStack.Entry entry, double x0, double x1, double y0, double y1,
+                          double z0, double z1, Vec3d cam, double cutoff, float fadeD, double pulseK) {
+        double step = gridStep;
+        double gt = 0.022;
+        double c2 = cutoff * cutoff;
+
+        // Стены при фиксированном X
+        for (double gx : new double[]{x0, x1}) {
+            if (Math.abs(gx - cam.x) >= cutoff) continue;
+            double zs = Math.max(z0, cam.z - cutoff), ze = Math.min(z1, cam.z + cutoff);
+            for (double z = z0 + Math.ceil((zs - z0) / step) * step; z <= ze + 1.0E-6; z += step) {
+                double dz = z - cam.z;
+                if ((gx - cam.x) * (gx - cam.x) + dz * dz > c2) continue;
+                edgeSeg(vc, entry, 1, y0, y1, gx, z, cam, cutoff, fadeD, gt, 1.0, pulseK, GRID_RGB, GRID_ALPHA, false);
+            }
+            double ys = Math.max(y0, cam.y - cutoff), ye = Math.min(y1, cam.y + cutoff);
+            for (double y = y0 + Math.ceil((ys - y0) / step) * step; y <= ye + 1.0E-6; y += step) {
+                edgeSeg(vc, entry, 2, z0, z1, gx, y, cam, cutoff, fadeD, gt, 1.0, pulseK, GRID_RGB, GRID_ALPHA, false);
+            }
+        }
+        // Стены при фиксированном Z
+        for (double gz : new double[]{z0, z1}) {
+            if (Math.abs(gz - cam.z) >= cutoff) continue;
+            double xs = Math.max(x0, cam.x - cutoff), xe = Math.min(x1, cam.x + cutoff);
+            for (double x = x0 + Math.ceil((xs - x0) / step) * step; x <= xe + 1.0E-6; x += step) {
+                double dx = x - cam.x;
+                if (dx * dx + (gz - cam.z) * (gz - cam.z) > c2) continue;
+                edgeSeg(vc, entry, 1, y0, y1, x, gz, cam, cutoff, fadeD, gt, 1.0, pulseK, GRID_RGB, GRID_ALPHA, false);
+            }
+            double ys = Math.max(y0, cam.y - cutoff), ye = Math.min(y1, cam.y + cutoff);
+            for (double y = y0 + Math.ceil((ys - y0) / step) * step; y <= ye + 1.0E-6; y += step) {
+                edgeSeg(vc, entry, 0, x0, x1, y, gz, cam, cutoff, fadeD, gt, 1.0, pulseK, GRID_RGB, GRID_ALPHA, false);
+            }
+        }
+        // Пол и потолок
+        if (topBottom) {
+            for (double gy : new double[]{y0, y1}) {
+                if (Math.abs(gy - cam.y) >= cutoff) continue;
+                double xs = Math.max(x0, cam.x - cutoff), xe = Math.min(x1, cam.x + cutoff);
+                for (double x = x0 + Math.ceil((xs - x0) / step) * step; x <= xe + 1.0E-6; x += step) {
+                    edgeSeg(vc, entry, 2, z0, z1, x, gy, cam, cutoff, fadeD, gt, 1.0, pulseK, GRID_RGB, GRID_ALPHA, false);
+                }
+                double zs = Math.max(z0, cam.z - cutoff), ze = Math.min(z1, cam.z + cutoff);
+                for (double z = z0 + Math.ceil((zs - z0) / step) * step; z <= ze + 1.0E-6; z += step) {
+                    edgeSeg(vc, entry, 0, x0, x1, gy, z, cam, cutoff, fadeD, gt, 1.0, pulseK, GRID_RGB, GRID_ALPHA, false);
+                }
+            }
+        }
+    }
+
+    // ----- Сегментированные линии со свечением (рёбра и сетка) -----
+
+    /**
+     * Линия, разбитая на сегменты, только в пределах дальности от камеры.
+     * axis: 0 — вдоль X (fixedA=y, fixedB=z), 1 — вдоль Y (fixedA=x, fixedB=z), 2 — вдоль Z (fixedA=x, fixedB=y).
+     * dash: 1.0 — сплошная; gradient: true — перелив EDGE_NEAR→EDGE_FAR, false — фиксированные rgb/baseAlpha.
+     */
+    private static void edgeSeg(VertexConsumer vc, MatrixStack.Entry entry, int axis, double from, double to,
+                                double fixedA, double fixedB, Vec3d cam, double cutoff, float fadeD, double t,
+                                double dash, double pulseK, int rgb, int baseAlpha, boolean gradient) {
+        if (to - from < 1.0E-6) return;
+        int n = Math.max(1, (int) Math.ceil((to - from) / CELL));
+        double scale = (to - from) / n;
+
+        double camAxis = axis == 0 ? cam.x : (axis == 1 ? cam.y : cam.z);
+        int i0 = Math.max(0, (int) Math.floor((camAxis - cutoff - from) / scale) - 1);
+        int i1 = Math.min(n - 1, (int) Math.ceil((camAxis + cutoff - from) / scale) + 1);
+
+        for (int i = i0; i <= i1; i++) {
+            double a = from + i * scale, b = a + scale;
+            double mx, my, mz;
+            if (axis == 0) {
+                mx = (a + b) * 0.5; my = fixedA; mz = fixedB;
+            } else if (axis == 1) {
+                mx = fixedA; my = (a + b) * 0.5; mz = fixedB;
+            } else {
+                mx = fixedA; my = fixedB; mz = (a + b) * 0.5;
+            }
+            double d = dist(mx, my, mz, cam);
+            if (d >= cutoff + scale * 0.5) continue;
+
+            int aFinal;
+            int segRgb;
+            if (gradient) {
+                double k = fadeK(Math.max(0.0, d - scale * 0.25), cutoff, fadeD) * pulseK;
+                aFinal = clampA(255 * k);
+                segRgb = lerpRgb(EDGE_NEAR, EDGE_FAR, d / cutoff);
+            } else {
+                double k = fadeK(Math.max(0.0, d - scale * 0.25), cutoff, fadeD) * pulseK;
+                aFinal = clampA(baseAlpha * k);
+                segRgb = rgb;
+            }
+            if (aFinal <= 2) continue;
+
+            double aEnd = a + (b - a) * dash;
+            // Свечение: широкий полупрозрачный голубой ореол + яркое ядро поверх.
+            int haloA = clampA(aFinal * 0.30);
+            if (haloA > 3) {
+                double ht = t * 3.2;
+                int hc = (haloA << 24) | (lerpRgb(segRgb, HALO_RGB, 0.65) & 0xFFFFFF);
+                if (axis == 0) {
+                    box(vc, entry, a, fixedA - ht, fixedB - ht, aEnd, fixedA + ht, fixedB + ht, hc);
+                } else if (axis == 1) {
+                    box(vc, entry, fixedA - ht, a, fixedB - ht, fixedA + ht, aEnd, fixedB + ht, hc);
+                } else {
+                    box(vc, entry, fixedA - ht, fixedB - ht, a, fixedA + ht, fixedB + ht, aEnd, hc);
+                }
+            }
+            int c = (aFinal << 24) | (segRgb & 0xFFFFFF);
+            if (axis == 0) {
+                box(vc, entry, a, fixedA - t, fixedB - t, aEnd, fixedA + t, fixedB + t, c);
+            } else if (axis == 1) {
+                box(vc, entry, fixedA - t, a, fixedB - t, fixedA + t, aEnd, fixedB + t, c);
+            } else {
+                box(vc, entry, fixedA - t, fixedB - t, a, fixedA + t, fixedB + t, aEnd, c);
+            }
+        }
+    }
+
+    // ----- Заливка стен (опционально), ячейками CELL x CELL -----
+
+    private static void wallX(VertexConsumer vc, MatrixStack.Entry entry, double x, double y0, double y1, double z0, double z1,
+                              int col, Vec3d cam, double cutoff, float fadeD) {
+        int baseA = (col >>> 24) & 0xFF;
+        int nz = (int) Math.ceil((z1 - z0) / CELL);
+        int ny = (int) Math.ceil((y1 - y0) / CELL);
+        int iz0 = Math.max(0, (int) Math.floor((cam.z - cutoff - z0) / CELL));
+        int iz1 = Math.min(nz - 1, (int) Math.ceil((cam.z + cutoff - z0) / CELL));
+        int iy0 = Math.max(0, (int) Math.floor((cam.y - cutoff - y0) / CELL));
+        int iy1 = Math.min(ny - 1, (int) Math.ceil((cam.y + cutoff - y0) / CELL));
+        for (int iz = iz0; iz <= iz1; iz++) {
+            double za = z0 + iz * CELL, zb = Math.min(z1, za + CELL);
+            for (int iy = iy0; iy <= iy1; iy++) {
+                double ya = y0 + iy * CELL, yb = Math.min(y1, ya + CELL);
+                if (dist(x, (ya + yb) * 0.5, (za + zb) * 0.5, cam) - CELL > cutoff) continue;
+                int a0 = scaledAlpha(baseA, dist(x, ya, za, cam), cutoff, fadeD);
+                int a1 = scaledAlpha(baseA, dist(x, yb, za, cam), cutoff, fadeD);
+                int a2 = scaledAlpha(baseA, dist(x, yb, zb, cam), cutoff, fadeD);
+                int a3 = scaledAlpha(baseA, dist(x, ya, zb, cam), cutoff, fadeD);
+                if (a0 <= 1 && a1 <= 1 && a2 <= 1 && a3 <= 1) continue;
+                int rgb = col & 0xFFFFFF;
+                vert(vc, entry, x, ya, za, (a0 << 24) | rgb);
+                vert(vc, entry, x, yb, za, (a1 << 24) | rgb);
+                vert(vc, entry, x, yb, zb, (a2 << 24) | rgb);
+                vert(vc, entry, x, ya, zb, (a3 << 24) | rgb);
+            }
+        }
+    }
+
+    private static void wallZ(VertexConsumer vc, MatrixStack.Entry entry, double z, double x0, double x1, double y0, double y1,
+                              int col, Vec3d cam, double cutoff, float fadeD) {
+        int baseA = (col >>> 24) & 0xFF;
+        int nx = (int) Math.ceil((x1 - x0) / CELL);
+        int ny = (int) Math.ceil((y1 - y0) / CELL);
+        int ix0 = Math.max(0, (int) Math.floor((cam.x - cutoff - x0) / CELL));
+        int ix1 = Math.min(nx - 1, (int) Math.ceil((cam.x + cutoff - x0) / CELL));
+        int iy0 = Math.max(0, (int) Math.floor((cam.y - cutoff - y0) / CELL));
+        int iy1 = Math.min(ny - 1, (int) Math.ceil((cam.y + cutoff - y0) / CELL));
+        for (int ix = ix0; ix <= ix1; ix++) {
+            double xa = x0 + ix * CELL, xb = Math.min(x1, xa + CELL);
+            for (int iy = iy0; iy <= iy1; iy++) {
+                double ya = y0 + iy * CELL, yb = Math.min(y1, ya + CELL);
+                if (dist((xa + xb) * 0.5, (ya + yb) * 0.5, z, cam) - CELL > cutoff) continue;
+                int a0 = scaledAlpha(baseA, dist(xa, ya, z, cam), cutoff, fadeD);
+                int a1 = scaledAlpha(baseA, dist(xb, ya, z, cam), cutoff, fadeD);
+                int a2 = scaledAlpha(baseA, dist(xb, yb, z, cam), cutoff, fadeD);
+                int a3 = scaledAlpha(baseA, dist(xa, yb, z, cam), cutoff, fadeD);
+                if (a0 <= 1 && a1 <= 1 && a2 <= 1 && a3 <= 1) continue;
+                int rgb = col & 0xFFFFFF;
+                vert(vc, entry, xa, ya, z, (a0 << 24) | rgb);
+                vert(vc, entry, xb, ya, z, (a1 << 24) | rgb);
+                vert(vc, entry, xb, yb, z, (a2 << 24) | rgb);
+                vert(vc, entry, xa, yb, z, (a3 << 24) | rgb);
+            }
+        }
+    }
+
+    private static void planeY(VertexConsumer vc, MatrixStack.Entry entry, double y, double x0, double x1, double z0, double z1,
+                               int col, Vec3d cam, double cutoff, float fadeD) {
+        int baseA = (col >>> 24) & 0xFF;
+        int nx = (int) Math.ceil((x1 - x0) / CELL);
+        int nz = (int) Math.ceil((z1 - z0) / CELL);
+        int ix0 = Math.max(0, (int) Math.floor((cam.x - cutoff - x0) / CELL));
+        int ix1 = Math.min(nx - 1, (int) Math.ceil((cam.x + cutoff - x0) / CELL));
+        int iz0 = Math.max(0, (int) Math.floor((cam.z - cutoff - z0) / CELL));
+        int iz1 = Math.min(nz - 1, (int) Math.ceil((cam.z + cutoff - z0) / CELL));
+        for (int ix = ix0; ix <= ix1; ix++) {
+            double xa = x0 + ix * CELL, xb = Math.min(x1, xa + CELL);
+            for (int iz = iz0; iz <= iz1; iz++) {
+                double za = z0 + iz * CELL, zb = Math.min(z1, za + CELL);
+                if (dist((xa + xb) * 0.5, y, (za + zb) * 0.5, cam) - CELL > cutoff) continue;
+                int a0 = scaledAlpha(baseA, dist(xa, y, za, cam), cutoff, fadeD);
+                int a1 = scaledAlpha(baseA, dist(xb, y, za, cam), cutoff, fadeD);
+                int a2 = scaledAlpha(baseA, dist(xb, y, zb, cam), cutoff, fadeD);
+                int a3 = scaledAlpha(baseA, dist(xa, y, zb, cam), cutoff, fadeD);
+                if (a0 <= 1 && a1 <= 1 && a2 <= 1 && a3 <= 1) continue;
+                int rgb = col & 0xFFFFFF;
+                vert(vc, entry, xa, y, za, (a0 << 24) | rgb);
+                vert(vc, entry, xb, y, za, (a1 << 24) | rgb);
+                vert(vc, entry, xb, y, zb, (a2 << 24) | rgb);
+                vert(vc, entry, xa, y, zb, (a3 << 24) | rgb);
+            }
+        }
+    }
+
+    // ----- Примитивы -----
+
+    private static void box(VertexConsumer vc, MatrixStack.Entry entry,
+                            double x0, double y0, double z0, double x1, double y1, double z1, int col) {
+        quad(vc, entry, x0, y0, z0, x0, y1, z0, x0, y1, z1, x0, y0, z1, col);
+        quad(vc, entry, x1, y0, z1, x1, y1, z1, x1, y1, z0, x1, y0, z0, col);
+        quad(vc, entry, x1, y0, z0, x1, y1, z0, x0, y1, z0, x0, y0, z0, col);
+        quad(vc, entry, x0, y0, z1, x0, y1, z1, x1, y1, z1, x1, y0, z1, col);
+        quad(vc, entry, x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0, col);
+        quad(vc, entry, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, col);
+    }
+
+    private static void quad(VertexConsumer vc, MatrixStack.Entry entry,
+                             double ax, double ay, double az,
+                             double bx, double by, double bz,
+                             double cx, double cy, double cz,
+                             double dx, double dy, double dz, int col) {
+        vert(vc, entry, ax, ay, az, col);
+        vert(vc, entry, bx, by, bz, col);
+        vert(vc, entry, cx, cy, cz, col);
+        vert(vc, entry, dx, dy, dz, col);
+    }
+
+    private static void vert(VertexConsumer vc, MatrixStack.Entry entry, double x, double y, double z, int col) {
+        int r = (col >> 16) & 0xFF, g = (col >> 8) & 0xFF, b = col & 0xFF, a = (col >>> 24) & 0xFF;
+        vc.vertex(entry, (float) x, (float) y, (float) z).color(r, g, b, a);
+    }
+}
