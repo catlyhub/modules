@@ -1,0 +1,193 @@
+package com.example.client.modules; // <-- поменяй package под свой клиент
+
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.network.OtherClientPlayerEntity;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.util.hit.EntityHitResult;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * AutoMessages — автоматически пишет оскорбления в общий чат (!текст) при сносе тотема
+ * или убийстве игрока. Fabric 1.21.11, Yarn mappings.
+ *
+ * Использование: один экземпляр, в клиентском тике вызывать tick(client).
+ * Режим: Mode.TOTEM (снос тотема) / Mode.KILL (убийство игрока).
+ */
+public final class AutoMessages {
+    public enum Mode {
+        TOTEM, // писать, когда у врага сработал тотем
+        KILL   // писать, когда ты убил игрока
+    }
+
+    public boolean enabled = false;
+    public Mode mode = Mode.TOTEM;
+
+    private static final long COOLDOWN_MS = 2000L;
+    private static final long KILL_WINDOW_MS = 8000L;
+
+    private static final String[] TOTEM_MESSAGES = {
+            "%s, тотем сдох, а ты всё ещё жив — исправляю, сука",
+            "%s, ну ты и уёбище, даже тотем за тебя не зацепился",
+            "%s, пиздец ты додик, тотем просрал как последний дебил",
+            "%s, блять, ты настолько убогий, что даже тотем от тебя сдох",
+            "%s, выблядок, тотем сожрал и думал, что крутой? Обосрался",
+            "%s, хуйло ты куриное, тотем в утиль, ты следующий",
+            "%s, ахахах, сука, тотем сгорел, а я даже не вспотел",
+            "%s, мразь, я тебе тотем выбил вместе с зубами, готовься",
+            "%s, у тебя тотем и тот работает лучше, чем твои руки, ублюдок",
+            "%s, тотем сдох нахуй — теперь молись, тварь, я всё равно тебя достану",
+            "%s, ты вообще понимаешь, какой ты бездарный уёбок? Тотем и тот не помог",
+            "%s, пизда тебе, уёбище, тотем уже в аду, следующий — ты",
+            "%s, тотем съел, как собака, и всё равно скулишь, жалкий хуй",
+            "%s, я тебя уничтожу, даже если ты все тотемы мира сожрёшь, чмо",
+            "%s, тотем — хуйня, ты — хуйня, не знаю, что из вас двоих бесполезнее, мусор",
+            "%s, гнида ты ебаная, я тебе тотем в жопу засуну и заставлю сдохнуть",
+            "%s, сука, ты труп ходячий, тотем лишь отсрочил твой позор",
+            "%s, тотем просрал, значит скоро просрёшь и остатки гордости, уёбок",
+            "%s, бля, ты такой убогий, что даже тотем тебя стыдится, выродок",
+            "%s, хуила, тотем досвидос, зато у меня на тебя ещё есть планы",
+            "%s, тотем сожрал — ничего, сейчас я тебе весь остальной рот порву, мразь",
+            "%s, пиздец, как же ты жалок: тотемом прикрылся, как шлюха простынёй, уёбище",
+            "%s, тотем кончился, а скилл так и не начался, дебил ебаный",
+            "%s, ублюдок, я тебе снёс тотем, теперь снесу и твоё ебало, урод",
+            "%s, тотем есть — мозгов нет, зато самоуважения ноль, хуйло",
+            "%s, ты настолько ничтожный, что даже тотем не считает тебя достойным, тварь",
+            "%s, тотем сдох, готовься жрать землю, уёбок",
+            "%s, сука, ты клоун: с тотемом и то на коленях стоишь",
+            "%s, тотем не вывез — ты следующий на вылет, чмошник ебаный",
+            "%s, блядь, да ты просто кусок говна, которому даже тотем не помогает"
+    };
+
+    private static final String[] KILL_MESSAGES = {
+            "%s, сдохни, хуйло, ты мне даже настроение не поднял",
+            "%s, ебать ты мусор, я тебя снёс и пошёл дальше, тварь",
+            "%s, блядь, ты вообще не игрок, ты ошибка природы, уёбище",
+            "%s, сука, как ты заебал своим нытьём, сдохни уже навсегда, чмо",
+            "%s, выблядок, ты мне на один удар, а понтов на весь сервер",
+            "%s, хуила, я тебя вскрыл как быка на скотобойне, наслаждайся, мразь",
+            "%s, пиздец ты днище, твой труп — единственное, что ты умеешь создавать",
+            "%s, я тебя выебал и выкинул, как презик, уёбок",
+            "%s, ублюдок, ты сдох, как собака под забором, и поделом тебе, гнида",
+            "%s, бля, ты настолько беспомощный, что даже боты смеются, убогий",
+            "%s, сука, ты меня своим ебалом только смешишь, дебил ебаный",
+            "%s, пизда тебе, уёбище, я тебя ещё и на респане выебу",
+            "%s, ты сдох, как последний чмошник, иди скули в угол, тварь",
+            "%s, я тебя уничтожил, а ты даже не понял, кто это сделал, долбоёб",
+            "%s, хуйло, у тебя руки из жопы, голова из камня, а сам ты ноль без палочки",
+            "%s, мразь ебаная, сдохнуть от такого как я — это позор на всю жизнь",
+            "%s, выродок, я тебя на куски порвал, иди собирай себя заново, дебил",
+            "%s, блядь, ты настолько жалок, что я даже не буду тебя добивать, чмо",
+            "%s, сука, я тебя убил, а ты даже не пикнул — бесхребетное уёбище",
+            "%s, ублюдок, тебе не в майнкрафт, тебе в дурдом, уёбок ебаный",
+            "%s, хуила, ты сдох — и мир стал чище, спасибо мне, тварь",
+            "%s, пиздец ты урод, я тебя одним ударом размазал по стене, чмошник",
+            "%s, гнида, ты вообще умеешь хоть что-то? Судя по трупу — нет, уёбище",
+            "%s, сука, я тебя снёс как дырявый носок, иди на помойку, мусор",
+            "%s, дебил ебаный, ты до сих пор не понял, что тебе тут не место",
+            "%s, мразь, в следующий раз я тебя ещё унизительнее убью, готовься, уёбок",
+            "%s, бля, ты настолько хуёвый, что даже твоя смерть мне не приносит радости, убогий",
+            "%s, выблядок, ты сдох, и никто не заметил — вот твоя ценность, хуйло",
+            "%s, сука, я тебя проткнул насквозь, иди зашивайся, тварь ебаная",
+            "%s, ты буквально кусок хуйни, а не игрок, сдохни, чмо"
+    };
+
+    private final Map<UUID, Boolean> hadTotem = new HashMap<>();
+    private PlayerEntity trackedVictim;
+    private ClientWorld trackedWorld;
+    private long trackedAt;
+    private long lastSent;
+    private boolean attackWasDown;
+    private int messageIndex;
+
+    public void tick(MinecraftClient client) {
+        if (!enabled || client == null || client.player == null || client.world == null) return;
+        if (mode == Mode.TOTEM) {
+            tickTotem(client.world, client.player);
+        } else {
+            tickKill(client, client.world, client.player);
+        }
+    }
+
+    // ---------- Режим TOTEM ----------
+
+    private void tickTotem(ClientWorld world, ClientPlayerEntity self) {
+        Set<UUID> present = new HashSet<>();
+        for (PlayerEntity player : world.getPlayers()) {
+            if (player == self || !(player instanceof OtherClientPlayerEntity)) continue;
+            if (!player.isAlive()) continue;
+            present.add(player.getUuid());
+
+            boolean has = holdsTotem(player);
+            boolean prev = hadTotem.getOrDefault(player.getUuid(), false);
+            hadTotem.put(player.getUuid(), has);
+
+            // Был тотем в руке, в следующий тик пропал, а ХП низкое => сработал тотем.
+            if (prev && !has && player.getHealth() <= 6.0f && player.getHealth() > 0.0f) {
+                send(TOTEM_MESSAGES, player.getName().getString());
+            }
+        }
+        hadTotem.keySet().removeIf(uuid -> !present.contains(uuid));
+    }
+
+    private static boolean holdsTotem(PlayerEntity player) {
+        return player.getMainHandStack().isOf(Items.TOTEM_OF_UNDYING)
+                || player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING);
+    }
+
+    // ---------- Режим KILL ----------
+
+    private void tickKill(MinecraftClient client, ClientWorld world, ClientPlayerEntity self) {
+        long now = System.currentTimeMillis();
+
+        boolean down = client.options.attackKey.isPressed();
+        if (down && !attackWasDown) {
+            if (client.crosshairTarget instanceof EntityHitResult hit) {
+                Entity hitEntity = hit.getEntity();
+                if (hitEntity instanceof PlayerEntity target && target != self) {
+                    trackedVictim = target;
+                    trackedWorld = world;
+                    trackedAt = now;
+                }
+            }
+        }
+        attackWasDown = down;
+
+        if (trackedVictim == null) return;
+        if (trackedWorld != world || now - trackedAt > KILL_WINDOW_MS) {
+            trackedVictim = null;
+            return;
+        }
+        boolean dead = trackedVictim.isDead() || trackedVictim.isRemoved() || trackedVictim.getHealth() <= 0.0f;
+        if (dead) {
+            send(KILL_MESSAGES, trackedVictim.getName().getString());
+            trackedVictim = null;
+        }
+    }
+
+    // ---------- Отправка ----------
+
+    private void send(String[] pool, String victimName) {
+        long now = System.currentTimeMillis();
+        if (now - lastSent < COOLDOWN_MS) return;
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client.player == null || client.player.networkHandler == null) return;
+
+        String template = pool[messageIndex % pool.length];
+        messageIndex++;
+        String message = String.format(template, victimName);
+        // ! в начале — чтобы сообщение ушло в общий чат (global).
+        String global = "!" + message;
+        if (global.length() > 250) global = global.substring(0, 250);
+        client.player.networkHandler.sendChatMessage(global);
+        lastSent = now;
+    }
+}
