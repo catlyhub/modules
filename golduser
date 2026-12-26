@@ -1,0 +1,1315 @@
+package com.example.client.modules;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.HandledScreen;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.LoreComponent;
+import net.minecraft.item.ItemStack;
+import net.minecraft.registry.Registries;
+import net.minecraft.screen.ScreenHandler;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.text.Text;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Pattern;
+
+/**
+ * AuctionBot — автономный бот аукциона ReallyWorld для любого Fabric-клиента (MC 1.21.11).
+ *
+ * Что умеет:
+ *  - парсит GUI аукциона (/ah, /auc): лоты, цены, продавцов, время;
+ *  - «Скан всех»: все страницы «Все Предметы», затем все страницы каждой категории (через «Выбрать категорию»);
+ *  - список «Цены закупки» (maxPrice), сводка цен по предметам (мин/медиана), только ценные/донатные вещи;
+ *  - АВТОБАЙ: сам открывает /ah, выбирает «Все Предметы», сам жмёт «Обновить Аукцион» каждые delayMs
+ *    и мгновенно покупает подходящий лот (клик по слоту + авто-подтверждение, если окно есть);
+ *  - режим simulation — только находить и писать в историю, ничего не покупать;
+ *  - конфиг и история: config/auctionbot.json.
+ *
+ * Подключение в своём клиенте:
+ *   1) client init:        AuctionBot.get().load();
+ *   2) client tick (каждый тик, например в END_CLIENT_TICK):  AuctionBot.get().tick(client);
+ *   3) системный чат (GAME-сообщения сервера, не overlay):    AuctionBot.get().onChat(text);
+ *   4) сохранить на выходе:                                    AuctionBot.get().save();
+ *   Настройки — публичные поля ниже (autoBuy, simulation, maxPages, delayMs и т.д.) и список entries.
+ */
+public final class AuctionBot {
+    // ===== Подключение =====
+    private static final AuctionBot INSTANCE = new AuctionBot();
+
+    public static AuctionBot get() {
+        return INSTANCE;
+    }
+
+    private AuctionBot() {
+    }
+
+    // ===== Публичные настройки =====
+    /** Модуль включён (для tick(): автобай работает при enabled && autoBuy). */
+    public boolean enabled = true;
+    /** АВТОБАЙ: обновлять страницу и покупать подходящие лоты. */
+    public boolean autoBuy = false;
+    /** Только искать и писать в историю, ничего не покупать. */
+    public boolean simulation = false;
+    /** Автоматически нажимать кнопку в окне подтверждения покупки. */
+    public boolean autoConfirm = true;
+    /** Обычный скан: сколько страниц листать. */
+    public int maxPages = 5;
+    /** Полный скан: сколько страниц листать в каждой категории. */
+    public int pagesPerCategory = 30;
+    /** Автобай: пауза между «Обновить Аукцион» (мс). Меньше — быстрее ловит. */
+    public int delayMs = 150;
+    /** Пауза между проходами обычного/полного скана (сек). */
+    public int periodSec = 5;
+
+    // ===== Слоты GUI аукциона ReallyWorld (контейнер 9x6, 90 слотов) =====
+    public static final int SORT_SLOT = 3;
+    public static final int REFRESH_SLOT = 4;
+    public static final int CATEGORY_SLOT = 5;
+    public static final int PREV_SLOT = 45;
+    public static final int MY_SLOT = 49;
+    public static final int NEXT_SLOT = 53;
+    public static final int CONTAINER_SLOTS = 54;
+    public static final int[] LOT_SLOTS = {
+            10, 11, 12, 13, 14, 15, 16,
+            19, 20, 21, 22, 23, 24, 25,
+            28, 29, 30, 31, 32, 33, 34,
+            37, 38, 39, 40, 41, 42, 43
+    };
+
+    public static final String CMD_OPEN = "ah";
+    public static final String CMD_MY = "auc my";
+
+    // ===== Типы данных =====
+
+    public static final class Lot {
+        public final String name;
+        public final String itemId;
+        public final long price;
+        public final String seller;
+        public final String expires;
+        public final int slot;
+        public final int page;
+        public final long time;
+        public final ItemStack icon;
+        public String category = "";
+
+        public Lot(String name, String itemId, long price, String seller, String expires, int slot, int page, long time, ItemStack icon) {
+            this.name = name;
+            this.itemId = itemId == null ? "" : itemId;
+            this.price = price;
+            this.seller = seller == null ? "" : seller;
+            this.expires = expires == null ? "" : expires;
+            this.slot = slot;
+            this.page = page;
+            this.time = time;
+            this.icon = icon;
+        }
+
+        public String key() {
+            return AuctionBot.norm(name) + "|" + price + "|" + seller.toLowerCase(Locale.ROOT);
+        }
+    }
+
+    public static final class Entry {
+        public String name;
+        public String itemId;
+        public long maxPrice;
+        public boolean enabled = true;
+        public int bought;
+        public long spent;
+
+        public Entry(String name, String itemId, long maxPrice) {
+            this.name = name;
+            this.itemId = itemId == null ? "" : itemId;
+            this.maxPrice = maxPrice;
+        }
+    }
+
+    public static final class Hist {
+        public long time;
+        public String type = "";
+        public String name = "";
+        public long price;
+        public String text = "";
+    }
+
+    public static final class Stat {
+        public String name = "";
+        public String itemId = "";
+        public String category = "";
+        public int count;
+        public long min;
+        public long max;
+        public long sum;
+        public long median;
+    }
+
+    public record CategoryItem(int slot, String name) {
+    }
+
+    public enum State { IDLE, WAIT_OPEN, WAIT_MY_OPEN, STABILIZE, READ_PAGE, WAIT_CHANGE, BUY_WAIT, CONFIRM_WAIT, WAIT_CATS, CAT_AUCTION_WAIT }
+
+    public enum Mode { NONE, SCAN, MY_LOTS, FULL }
+
+    public enum Result { CONFIRMED, REJECTED, FAILED }
+
+    // ===== Данные =====
+    public final List<Entry> entries = new ArrayList<>();
+    public final List<Lot> market = new ArrayList<>();
+    public final List<Lot> myLots = new ArrayList<>();
+    public final List<Hist> history = new ArrayList<>();
+    public int scansDone;
+    public int pagesSeen;
+    public int lotsSeen;
+    public int bought;
+    public long spent;
+    public int foundSim;
+
+    // ===== Внутреннее состояние =====
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Pattern COLOR_CODES = Pattern.compile("§.");
+    private static final Pattern SPACES = Pattern.compile("\\s+");
+    private static final int MAX_MARKET = 4000;
+
+    private final Map<String, Integer> marketIndex = new HashMap<>();
+    private State state = State.IDLE;
+    private Mode mode = Mode.NONE;
+    private int wait;
+    private int changeTicks;
+    private int pagesDone;
+    private int scanMaxPages = 5;
+    private String lastFp = "";
+    private String stableFp = "";
+    private String lastPassiveFp = "";
+    private long nextRefreshAt = 0;
+    private long lastPassiveAt = 0;
+    private final List<CategoryItem> cats = new ArrayList<>();
+    private int catIndex = -1;
+    private String currentCat = "";
+    private boolean needAllFirst;
+    private boolean autoSelectAll;
+    private List<Stat> statsCache;
+    private Map<String, Stat> statsByKey;
+    private int version;
+    private Lot pendingBuy;
+    private boolean confirmClicked;
+    private long nextScanAt = 0;
+    private String status = "Ожидание";
+    private String lastError = "";
+
+    // ===== Геттеры состояния =====
+
+    public State getState() {
+        return state;
+    }
+
+    public Mode getMode() {
+        return mode;
+    }
+
+    public String getStatus() {
+        return status;
+    }
+
+    public String getLastError() {
+        return lastError;
+    }
+
+    public int getPagesDone() {
+        return pagesDone;
+    }
+
+    public int getScanMaxPages() {
+        return scanMaxPages;
+    }
+
+    public String getCurrentCat() {
+        return currentCat;
+    }
+
+    public int version() {
+        return version;
+    }
+
+    public void setStatus(String text) {
+        this.status = text;
+    }
+
+    // ===== Утилиты =====
+
+    public static String norm(String s) {
+        return cleanName(s).toLowerCase(Locale.ROOT);
+    }
+
+    public static String fmt(long n) {
+        boolean neg = n < 0;
+        String s = Long.toString(n);
+        if (neg) s = s.substring(1);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            if (i > 0 && (s.length() - i) % 3 == 0) sb.append(' ');
+            sb.append(s.charAt(i));
+        }
+        return (neg ? "-" : "") + sb;
+    }
+
+    public static String cleanName(String s) {
+        if (s == null) return "";
+        s = COLOR_CODES.matcher(s).replaceAll("");
+        s = s.replace('\u00A0', ' ');
+        return SPACES.matcher(s).replaceAll(" ").trim();
+    }
+
+    /** Число из строки: только цифры («1 500 000» -> 1500000). */
+    public static long parseNumber(String s) {
+        if (s == null) return -1;
+        StringBuilder digits = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9') digits.append(c);
+        }
+        if (digits.isEmpty() || digits.length() > 18) return -1;
+        try {
+            return Long.parseLong(digits.toString());
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    // ===== Парсер GUI аукциона =====
+
+    private static boolean named(ItemStack stack, String part) {
+        return stack != null && !stack.isEmpty()
+                && stack.getName().getString().toLowerCase(Locale.ROOT).contains(part.toLowerCase(Locale.ROOT));
+    }
+
+    public static boolean isAuction(ScreenHandler h) {
+        if (h == null || h.slots.size() != 90) return false;
+        return named(h.getSlot(MY_SLOT).getStack(), "Ваши Товары")
+                || named(h.getSlot(SORT_SLOT).getStack(), "Сортировка")
+                || named(h.getSlot(REFRESH_SLOT).getStack(), "Обновить Аукцион")
+                || named(h.getSlot(NEXT_SLOT).getStack(), "Следующая страница")
+                || named(h.getSlot(PREV_SLOT).getStack(), "Предыдущая страница");
+    }
+
+    public static boolean hasNext(ScreenHandler h) {
+        return h != null && h.slots.size() > NEXT_SLOT && named(h.getSlot(NEXT_SLOT).getStack(), "Следующая страница");
+    }
+
+    public static boolean hasPrev(ScreenHandler h) {
+        return h != null && h.slots.size() > PREV_SLOT && named(h.getSlot(PREV_SLOT).getStack(), "Предыдущая страница");
+    }
+
+    private static boolean hasPriceLore(ItemStack st) {
+        LoreComponent lore = st.get(DataComponentTypes.LORE);
+        if (lore == null) return false;
+        for (Text line : lore.lines()) {
+            if (cleanName(line.getString()).startsWith("Цена:")) return true;
+        }
+        return false;
+    }
+
+    public static boolean isCategories(ScreenHandler h) {
+        if (h == null || h.slots.size() != 90 || isAuction(h)) return false;
+        int count = 0;
+        for (int i = 9; i <= 44; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (st.isEmpty()) continue;
+            if (!hasPriceLore(st)) count++;
+        }
+        return count >= 2;
+    }
+
+    public static List<CategoryItem> categories(ScreenHandler h) {
+        List<CategoryItem> out = new ArrayList<>();
+        if (h == null) return out;
+        for (int i = 9; i <= 44; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (st.isEmpty() || hasPriceLore(st)) continue;
+            String name = cleanName(st.getName().getString());
+            if (!name.isEmpty()) out.add(new CategoryItem(i, name));
+        }
+        return out;
+    }
+
+    public static String selectedCategory(ScreenHandler h) {
+        if (h == null || h.slots.size() <= CATEGORY_SLOT) return "";
+        for (String line : loreText(h.getSlot(CATEGORY_SLOT).getStack()).split("\n")) {
+            String t = cleanName(line);
+            if (t.startsWith("Сейчас выбрана:")) return t.substring(14).replaceAll("^[:\\s]+", "").trim();
+        }
+        return "";
+    }
+
+    public static boolean isMyLots(ScreenHandler h) {
+        if (h == null || h.slots.size() != 90 || isAuction(h)) return false;
+        for (int slot : LOT_SLOTS) {
+            if (slot < h.slots.size() && parseLot(h.getSlot(slot).getStack(), slot, 0, false) != null) return true;
+        }
+        return false;
+    }
+
+    public static List<Lot> parseLots(ScreenHandler h, int page) {
+        return parseLots(h, page, true);
+    }
+
+    public static List<Lot> parseLots(ScreenHandler h, int page, boolean requireBuyHint) {
+        List<Lot> out = new ArrayList<>();
+        if (h == null) return out;
+        for (int slot : LOT_SLOTS) {
+            if (slot >= h.slots.size()) break;
+            Lot lot = parseLot(h.getSlot(slot).getStack(), slot, page, requireBuyHint);
+            if (lot != null) out.add(lot);
+        }
+        return out;
+    }
+
+    public static Lot parseLot(ItemStack stack, int slot, int page, boolean requireBuyHint) {
+        if (stack == null || stack.isEmpty()) return null;
+        LoreComponent lore = stack.get(DataComponentTypes.LORE);
+        if (lore == null) return null;
+        long price = -1;
+        String seller = "";
+        String expires = "";
+        boolean buyHint = false;
+        for (Text line : lore.lines()) {
+            String t = cleanName(line.getString());
+            if (t.startsWith("Цена:")) {
+                price = parseNumber(t.substring(5));
+            } else if (t.startsWith("Продавец:")) {
+                String rest = t.substring(8).trim();
+                int par = rest.indexOf('(');
+                seller = (par > 0 ? rest.substring(0, par) : rest).replaceAll("^[:\\s]+", "").trim();
+            } else if (t.startsWith("Истекает через:")) {
+                expires = t.substring(14).replaceAll("^[:\\s]+", "").trim();
+            } else if (t.toLowerCase(Locale.ROOT).contains("чтобы купить")) {
+                buyHint = true;
+            }
+        }
+        if (price < 0 || (requireBuyHint && !buyHint)) return null;
+        String name = cleanName(stack.getName().getString());
+        if (name.isEmpty()) return null;
+        String itemId = Registries.ITEM.getId(stack.getItem()).toString();
+        return new Lot(name, itemId, price, seller, expires, slot, page, System.currentTimeMillis(), stack.copy());
+    }
+
+    public static String loreText(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return "";
+        LoreComponent lore = stack.get(DataComponentTypes.LORE);
+        if (lore == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (Text line : lore.lines()) sb.append(line.getString()).append('\n');
+        return sb.toString();
+    }
+
+    public static String fingerprint(ScreenHandler h) {
+        if (h == null) return "";
+        StringBuilder sb = new StringBuilder();
+        int n = Math.min(CONTAINER_SLOTS, h.slots.size());
+        for (int i = 0; i < n; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (st.isEmpty()) {
+                sb.append('.');
+                continue;
+            }
+            sb.append(Registries.ITEM.getId(st.getItem())).append('x').append(st.getCount());
+            sb.append(':').append(st.getName().getString().hashCode());
+            LoreComponent lore = st.get(DataComponentTypes.LORE);
+            if (lore != null) sb.append(':').append(lore.lines().toString().hashCode());
+        }
+        return sb.toString();
+    }
+
+    // ===== Записи «Цены закупки» =====
+
+    public Entry findEntry(String name) {
+        String n = norm(name);
+        for (Entry e : entries) {
+            if (norm(e.name).equals(n)) return e;
+        }
+        return null;
+    }
+
+    public Entry getOrCreate(String name, String itemId) {
+        Entry e = findEntry(name);
+        if (e == null) {
+            e = new Entry(cleanName(name), itemId, 0);
+            entries.add(e);
+            save();
+        }
+        return e;
+    }
+
+    public void removeEntry(Entry e) {
+        entries.remove(e);
+        save();
+    }
+
+    // ===== История / чат =====
+
+    public void addHistory(String type, String name, long price, String text) {
+        Hist e = new Hist();
+        e.time = System.currentTimeMillis();
+        e.type = type;
+        e.name = name;
+        e.price = price;
+        e.text = text;
+        history.add(0, e);
+        while (history.size() > 200) history.remove(history.size() - 1);
+    }
+
+    /** Вызывать на системных сообщениях сервера (GAME, не overlay). */
+    public void onChat(String message) {
+        if (message == null || !enabled) return;
+        String raw = message.trim();
+        if (raw.isEmpty()) return;
+        String m = raw.toLowerCase(Locale.ROOT);
+        boolean auctionMsg = m.startsWith("аукцион") || m.contains("аукцион >") || m.contains("аукцион »") || m.contains("аукцион:");
+        boolean result = m.contains("недостаточно средств") || m.contains("вы купили") || m.contains("вы продали")
+                || m.contains("лот куплен") || m.contains("лот продан");
+        if (!auctionMsg && !result) return;
+        if (m.contains("нашли баг")) return;
+        addHistory("chat", "", 0, raw.length() > 160 ? raw.substring(0, 160) : raw);
+        if (m.contains("недостаточно")) status = "Недостаточно средств";
+    }
+
+    // ===== Запуск сканеров =====
+
+    /** Обычный скан: до pages страниц текущей категории. */
+    public boolean startScan(MinecraftClient client, int pages) {
+        if (client.player == null || client.getNetworkHandler() == null || state != State.IDLE) return false;
+        autoSelectAll = false;
+        needAllFirst = false;
+        scanMaxPages = Math.max(1, pages);
+        clearMarket();
+        pagesDone = 0;
+        if (client.currentScreen instanceof HandledScreen<?> hs && isAuction(hs.getScreenHandler())) {
+            mode = Mode.SCAN;
+            stableFp = fingerprint(hs.getScreenHandler());
+            lastFp = stableFp;
+            state = State.STABILIZE;
+            wait = 3;
+            status = "Сканирование...";
+            return true;
+        }
+        if (client.currentScreen != null) return false;
+        client.getNetworkHandler().sendChatCommand(CMD_OPEN);
+        mode = Mode.SCAN;
+        state = State.WAIT_OPEN;
+        wait = 80;
+        status = "Открытие аукциона...";
+        return true;
+    }
+
+    /** Полный скан: «Все Предметы» (все страницы), затем все страницы каждой категории. */
+    public boolean startFullScan(MinecraftClient client, int pagesPerCat) {
+        if (client.player == null || client.getNetworkHandler() == null || state != State.IDLE) return false;
+        pagesPerCategory = Math.max(1, pagesPerCat);
+        scanMaxPages = pagesPerCategory;
+        clearMarket();
+        catIndex = -1;
+        needAllFirst = true;
+        autoSelectAll = false;
+        currentCat = "";
+        pagesDone = 0;
+        mode = Mode.FULL;
+        if (client.currentScreen instanceof HandledScreen<?> hs && isAuction(hs.getScreenHandler())) {
+            clickSlot(client, hs.getScreenHandler(), CATEGORY_SLOT);
+            state = State.WAIT_CATS;
+            wait = 40;
+            status = "Полный скан: выбор категории...";
+            return true;
+        }
+        if (client.currentScreen != null) return false;
+        client.getNetworkHandler().sendChatCommand(CMD_OPEN);
+        state = State.WAIT_OPEN;
+        wait = 80;
+        status = "Полный скан: открытие аукциона...";
+        return true;
+    }
+
+    /** Собрать свои лоты («Ваши товары» / /auc my). */
+    public boolean startMyLots(MinecraftClient client) {
+        if (client.player == null || client.getNetworkHandler() == null || state != State.IDLE) return false;
+        myLots.clear();
+        if (client.currentScreen instanceof HandledScreen<?> hs && isAuction(hs.getScreenHandler())) {
+            ScreenHandler h = hs.getScreenHandler();
+            mode = Mode.MY_LOTS;
+            clickSlot(client, h, MY_SLOT);
+            lastFp = fingerprint(h);
+            state = State.WAIT_CHANGE;
+            changeTicks = 0;
+            status = "Открытие «Мои лоты»...";
+            return true;
+        }
+        if (client.currentScreen != null) return false;
+        client.getNetworkHandler().sendChatCommand(CMD_MY);
+        mode = Mode.MY_LOTS;
+        state = State.WAIT_MY_OPEN;
+        wait = 80;
+        status = "Открытие «Мои лоты»...";
+        return true;
+    }
+
+    public boolean clickRefresh(MinecraftClient client) {
+        if (client.currentScreen instanceof HandledScreen<?> hs && isAuction(hs.getScreenHandler())) {
+            clickSlot(client, hs.getScreenHandler(), REFRESH_SLOT);
+            return true;
+        }
+        return false;
+    }
+
+    /** Остановить любой активный скан/автобай (автобай не перезапустится, пока снова не включат autoBuy или не вызовут start-метод). */
+    public void cancel() {
+        autoSelectAll = false;
+        needAllFirst = false;
+        nextRefreshAt = 0;
+        nextScanAt = System.currentTimeMillis() + Math.max(500, periodSec * 1000L);
+        if (state != State.IDLE) {
+            state = State.IDLE;
+            mode = Mode.NONE;
+            pendingBuy = null;
+            status = "Остановлено";
+        }
+    }
+
+    public void resetDelays() {
+        wait = 0;
+        changeTicks = 0;
+        nextScanAt = 0;
+        nextRefreshAt = 0;
+        autoSelectAll = false;
+        if (state != State.IDLE) {
+            state = State.IDLE;
+            mode = Mode.NONE;
+            pendingBuy = null;
+            status = "Сброшено";
+        } else {
+            status = "Задержки сброшены";
+        }
+    }
+
+    // ===== Главный тик (вызывать каждый клиентский тик) =====
+
+    public void tick(MinecraftClient client) {
+        if (client.player == null || client.getNetworkHandler() == null) {
+            if (state != State.IDLE) {
+                state = State.IDLE;
+                mode = Mode.NONE;
+                pendingBuy = null;
+                status = "Ожидание";
+            }
+            return;
+        }
+        switch (state) {
+            case IDLE -> {
+            }
+            case WAIT_OPEN -> tickWaitOpen(client);
+            case WAIT_MY_OPEN -> tickWaitMyOpen(client);
+            case WAIT_CATS -> tickWaitCats(client);
+            case CAT_AUCTION_WAIT -> tickCatAuctionWait(client);
+            case WAIT_CHANGE -> tickWaitChange(client);
+            case STABILIZE -> {
+                if (countdown()) tickStabilize(client);
+            }
+            case READ_PAGE -> {
+                if (countdown()) doReadPage(client);
+            }
+            case BUY_WAIT -> tickBuyWait(client);
+            case CONFIRM_WAIT -> tickConfirmWait(client);
+        }
+        if (enabled && autoBuy && state == State.IDLE) autoLoop(client);
+    }
+
+    private boolean countdown() {
+        if (wait > 0) {
+            wait--;
+            return false;
+        }
+        return true;
+    }
+
+    private ScreenHandler auctionHandler(MinecraftClient client) {
+        if (client.currentScreen instanceof HandledScreen<?> hs) {
+            ScreenHandler h = hs.getScreenHandler();
+            if (isAuction(h)) return h;
+        }
+        return null;
+    }
+
+    private void clickSlot(MinecraftClient client, ScreenHandler h, int slot) {
+        if (client.interactionManager == null || client.player == null || h == null) return;
+        client.interactionManager.clickSlot(h.syncId, slot, 0, SlotActionType.PICKUP, client.player);
+    }
+
+    private void tickWaitOpen(MinecraftClient client) {
+        ScreenHandler h = auctionHandler(client);
+        if (h != null) {
+            if (autoSelectAll) {
+                autoSelectAll = false;
+                needAllFirst = true;
+                clickSlot(client, h, CATEGORY_SLOT);
+                state = State.WAIT_CATS;
+                wait = 40;
+                status = "Автобай: выбор категории...";
+                return;
+            }
+            if (mode == Mode.FULL) {
+                clickSlot(client, h, CATEGORY_SLOT);
+                state = State.WAIT_CATS;
+                wait = 40;
+                status = "Полный скан: выбор категории...";
+                return;
+            }
+            pagesDone = 0;
+            stableFp = fingerprint(h);
+            lastFp = stableFp;
+            state = State.STABILIZE;
+            wait = 3;
+            return;
+        }
+        if (--wait <= 0) fail("Аукцион не открылся (/ah)");
+    }
+
+    private void tickWaitMyOpen(MinecraftClient client) {
+        if (client.currentScreen instanceof HandledScreen<?> hs) {
+            ScreenHandler h = hs.getScreenHandler();
+            if (h.slots.size() == 90 && !isAuction(h)) {
+                collectMyLots(h);
+                return;
+            }
+            if (h.slots.size() == 90 && isAuction(h)) {
+                clickSlot(client, h, MY_SLOT);
+                lastFp = fingerprint(h);
+                state = State.WAIT_CHANGE;
+                changeTicks = 0;
+                return;
+            }
+        }
+        if (--wait <= 0) fail("«Мои лоты» не открылись");
+    }
+
+    private void tickWaitChange(MinecraftClient client) {
+        if (mode == Mode.MY_LOTS) {
+            if (client.currentScreen instanceof HandledScreen<?> hs) {
+                ScreenHandler h = hs.getScreenHandler();
+                if (h.slots.size() == 90 && !isAuction(h)) {
+                    collectMyLots(h);
+                    return;
+                }
+            }
+            if (++changeTicks > 40) fail("«Мои лоты» не открылись");
+            return;
+        }
+        ScreenHandler h = auctionHandler(client);
+        if (h == null) {
+            fail("Экран аукциона закрыт");
+            return;
+        }
+        String fp = fingerprint(h);
+        if (!fp.equals(lastFp)) {
+            lastFp = fp;
+            stableFp = fp;
+            state = State.STABILIZE;
+            wait = 3;
+            return;
+        }
+        if (++changeTicks > 50) finishScan(client);
+    }
+
+    private void tickStabilize(MinecraftClient client) {
+        ScreenHandler h = auctionHandler(client);
+        if (h == null) {
+            if (mode == Mode.MY_LOTS && client.currentScreen instanceof HandledScreen<?> hs) {
+                ScreenHandler other = hs.getScreenHandler();
+                if (other.slots.size() == 90) {
+                    collectMyLots(other);
+                    return;
+                }
+            }
+            fail("Экран аукциона закрыт");
+            return;
+        }
+        String fp = fingerprint(h);
+        if (!fp.equals(stableFp)) {
+            stableFp = fp;
+            lastFp = fp;
+            wait = 3;
+            return;
+        }
+        state = State.READ_PAGE;
+        wait = 1;
+    }
+
+    private void tickWaitCats(MinecraftClient client) {
+        if (client.currentScreen instanceof HandledScreen<?> hs) {
+            ScreenHandler h = hs.getScreenHandler();
+            if (isCategories(h)) {
+                cats.clear();
+                cats.addAll(categories(h));
+                if (cats.isEmpty()) {
+                    fail("Категории не найдены");
+                    return;
+                }
+                CategoryItem chosen;
+                if (needAllFirst) {
+                    needAllFirst = false;
+                    chosen = cats.get(0);
+                    for (CategoryItem c : cats) {
+                        if (c.name().toLowerCase(Locale.ROOT).contains("все")) {
+                            chosen = c;
+                            break;
+                        }
+                    }
+                    catIndex = cats.indexOf(chosen);
+                } else {
+                    int next = catIndex + 1;
+                    while (next < cats.size() && cats.get(next).name().toLowerCase(Locale.ROOT).contains("все")) next++;
+                    if (next >= cats.size()) {
+                        finishFull(client);
+                        return;
+                    }
+                    catIndex = next;
+                    chosen = cats.get(catIndex);
+                }
+                currentCat = chosen.name();
+                clickSlot(client, h, chosen.slot());
+                state = State.CAT_AUCTION_WAIT;
+                wait = 40;
+                status = "Полный скан: " + currentCat;
+                return;
+            }
+        }
+        if (--wait <= 0) fail("Экран категорий не открылся");
+    }
+
+    private void tickCatAuctionWait(MinecraftClient client) {
+        ScreenHandler h = auctionHandler(client);
+        if (h != null) {
+            pagesDone = 0;
+            changeTicks = 0;
+            stableFp = fingerprint(h);
+            lastFp = stableFp;
+            String sel = selectedCategory(h);
+            if (!sel.isEmpty()) currentCat = sel;
+            state = State.STABILIZE;
+            wait = 3;
+            status = "Полный скан: " + currentCat;
+            return;
+        }
+        if (--wait <= 0) fail("Категория не открылась: " + currentCat);
+    }
+
+    private void doReadPage(MinecraftClient client) {
+        if (mode == Mode.MY_LOTS) {
+            if (client.currentScreen instanceof HandledScreen<?> hs) collectMyLots(hs.getScreenHandler());
+            else fail("Экран закрыт");
+            return;
+        }
+        ScreenHandler h = auctionHandler(client);
+        if (h == null) {
+            fail("Экран аукциона закрыт");
+            return;
+        }
+        List<Lot> lots = parseLots(h, pagesDone + 1);
+        pagesDone++;
+        pagesSeen++;
+        lotsSeen += lots.size();
+        for (Lot lot : lots) {
+            if (mode == Mode.FULL) lot.category = currentCat;
+            addMarket(lot);
+        }
+        lastFp = fingerprint(h);
+        status = mode == Mode.FULL
+                ? "Полный скан [" + currentCat + "]: стр. " + pagesDone + "/" + scanMaxPages + " · лотов " + market.size()
+                : "Сканирование: стр. " + pagesDone + "/" + scanMaxPages + " · лотов " + market.size();
+
+        Lot target = findTarget(lots);
+        if (target != null) {
+            if (simulation) {
+                recordFound(target);
+            } else {
+                beginBuy(client, h, target);
+                return;
+            }
+        }
+        if (pagesDone < scanMaxPages && hasNext(h)) {
+            clickSlot(client, h, NEXT_SLOT);
+            state = State.WAIT_CHANGE;
+            changeTicks = 0;
+            return;
+        }
+        finishScan(client);
+    }
+
+    private void finishScan(MinecraftClient client) {
+        if (mode == Mode.FULL) {
+            ScreenHandler h = auctionHandler(client);
+            if (h != null) {
+                clickSlot(client, h, CATEGORY_SLOT);
+                state = State.WAIT_CATS;
+                wait = 40;
+                status = "Выбор следующей категории...";
+                return;
+            }
+        }
+        scansDone++;
+        state = State.IDLE;
+        mode = Mode.NONE;
+        status = "Готово: " + pagesDone + " стр., " + market.size() + " лотов";
+        addHistory("scan", "", 0, "Скан: " + pagesDone + " стр., " + market.size() + " лотов");
+        save();
+        nextScanAt = System.currentTimeMillis() + Math.max(500, periodSec * 1000L);
+    }
+
+    private void finishFull(MinecraftClient client) {
+        scansDone++;
+        status = "Готово (все категории): " + pagesSeen + " стр., " + market.size() + " лотов";
+        addHistory("scan", "", 0, status);
+        save();
+        state = State.IDLE;
+        mode = Mode.NONE;
+        nextScanAt = System.currentTimeMillis() + Math.max(500, periodSec * 1000L);
+        if (client.currentScreen instanceof HandledScreen<?> hs && isCategories(hs.getScreenHandler())) {
+            client.player.closeHandledScreen();
+        }
+    }
+
+    private void collectMyLots(ScreenHandler h) {
+        myLots.clear();
+        myLots.addAll(parseLots(h, 0, false));
+        state = State.IDLE;
+        mode = Mode.NONE;
+        status = "Мои лоты: " + myLots.size();
+        addHistory("scan", "", 0, "Мои лоты: " + myLots.size());
+        save();
+    }
+
+    private void fail(String why) {
+        lastError = why;
+        status = why;
+        addHistory("error", "", 0, why);
+        state = State.IDLE;
+        mode = Mode.NONE;
+        pendingBuy = null;
+        autoSelectAll = false;
+        needAllFirst = false;
+        nextScanAt = System.currentTimeMillis() + Math.max(1500, periodSec * 1000L);
+    }
+
+    // ===== АВТОБАЙ =====
+
+    private void startAutoScan(MinecraftClient client) {
+        if (state != State.IDLE) return;
+        mode = Mode.SCAN;
+        scanMaxPages = 1;
+        pagesDone = 0;
+        needAllFirst = false;
+        if (client.currentScreen instanceof HandledScreen<?> hs && isAuction(hs.getScreenHandler())) {
+            String sel = selectedCategory(hs.getScreenHandler());
+            if (sel.contains("Все") || sel.isEmpty()) {
+                stableFp = fingerprint(hs.getScreenHandler());
+                lastFp = stableFp;
+                state = State.STABILIZE;
+                wait = 3;
+                return;
+            }
+            needAllFirst = true;
+            clickSlot(client, hs.getScreenHandler(), CATEGORY_SLOT);
+            state = State.WAIT_CATS;
+            wait = 40;
+            status = "Автобай: выбор категории...";
+            return;
+        }
+        if (client.currentScreen != null) return;
+        client.getNetworkHandler().sendChatCommand(CMD_OPEN);
+        autoSelectAll = true;
+        state = State.WAIT_OPEN;
+        wait = 80;
+        status = "Автобай: открытие аукциона...";
+    }
+
+    private void autoLoop(MinecraftClient client) {
+        if (client.player == null) return;
+        if (client.currentScreen == null) {
+            if (System.currentTimeMillis() >= nextScanAt) startAutoScan(client);
+            return;
+        }
+        if (!(client.currentScreen instanceof HandledScreen<?> hs)) return;
+        ScreenHandler h = hs.getScreenHandler();
+        if (!isAuction(h)) return;
+
+        passiveCheck(client);
+        if (state != State.IDLE) return;
+
+        long now = System.currentTimeMillis();
+        if (now >= nextRefreshAt) {
+            nextRefreshAt = now + Math.max(50, delayMs);
+            clickSlot(client, h, REFRESH_SLOT);
+        }
+    }
+
+    public void passiveCheck(MinecraftClient client) {
+        if (!(client.currentScreen instanceof HandledScreen<?> hs)) {
+            lastPassiveFp = "";
+            return;
+        }
+        ScreenHandler h = hs.getScreenHandler();
+        if (!isAuction(h)) {
+            lastPassiveFp = "";
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastPassiveAt < 40) return;
+        lastPassiveAt = now;
+        String fp = fingerprint(h);
+        if (fp.equals(lastPassiveFp)) return;
+        lastPassiveFp = fp;
+        List<Lot> lots = parseLots(h, 0);
+        for (Lot lot : lots) addMarket(lot);
+        Lot target = findTarget(lots);
+        if (target != null) {
+            if (simulation) recordFound(target);
+            else beginBuy(client, h, target);
+        }
+    }
+
+    private Lot findTarget(List<Lot> lots) {
+        if (!autoBuy || entries.isEmpty()) return null;
+        Lot best = null;
+        for (Lot lot : lots) {
+            Entry e = findEntry(lot.name);
+            if (e == null || !e.enabled || e.maxPrice <= 0) continue;
+            if (lot.price > e.maxPrice) continue;
+            if (best == null || lot.price < best.price) best = lot;
+        }
+        return best;
+    }
+
+    private void recordFound(Lot lot) {
+        long now = System.currentTimeMillis();
+        String n = norm(lot.name);
+        for (Hist h : history) {
+            if (now - h.time > 60_000) break;
+            if ("found".equals(h.type) && norm(h.name).equals(n) && h.price == lot.price) return;
+        }
+        foundSim++;
+        addHistory("found", lot.name, lot.price, "Найден (симуляция): " + lot.name + " за " + fmt(lot.price) + " у " + lot.seller);
+    }
+
+    // ===== Покупка =====
+
+    private void beginBuy(MinecraftClient client, ScreenHandler h, Lot lot) {
+        pendingBuy = lot;
+        confirmClicked = false;
+        clickSlot(client, h, lot.slot);
+        state = State.BUY_WAIT;
+        changeTicks = 0;
+        status = "Покупка: " + lot.name + " за " + fmt(lot.price);
+    }
+
+    private void finishBuy(Result result) {
+        if (pendingBuy != null) {
+            Lot lot = pendingBuy;
+            if (!simulation) {
+                if (result == Result.CONFIRMED) {
+                    bought++;
+                    spent += lot.price;
+                    Entry e = findEntry(lot.name);
+                    if (e != null) {
+                        e.bought++;
+                        e.spent += lot.price;
+                    }
+                    addHistory("buy", lot.name, lot.price, "Куплено: " + lot.name + " за " + fmt(lot.price));
+                    status = "Куплено: " + lot.name + " за " + fmt(lot.price);
+                } else if (result == Result.REJECTED) {
+                    addHistory("warn", lot.name, lot.price, "Клик по лоту: " + lot.name + " за " + fmt(lot.price) + " (лот остался на месте)");
+                    status = "Лот не куплен: " + lot.name;
+                } else {
+                    addHistory("warn", lot.name, lot.price, "Покупка не подтверждена: " + lot.name + " за " + fmt(lot.price));
+                    status = "Покупка не подтверждена: " + lot.name;
+                }
+                save();
+            }
+        }
+        pendingBuy = null;
+        state = State.IDLE;
+        mode = Mode.NONE;
+        nextRefreshAt = 0;
+        nextScanAt = 0;
+    }
+
+    private void tickBuyWait(MinecraftClient client) {
+        if (client.currentScreen instanceof HandledScreen<?> hs) {
+            ScreenHandler h = hs.getScreenHandler();
+            if (!isAuction(h)) {
+                if (autoConfirm && !confirmClicked) {
+                    int slot = findConfirmSlot(h);
+                    if (slot >= 0) {
+                        clickSlot(client, h, slot);
+                        confirmClicked = true;
+                        status = "Подтверждение покупки...";
+                    }
+                }
+                state = State.CONFIRM_WAIT;
+                changeTicks = 0;
+                return;
+            }
+            if (pendingBuy != null && pendingBuy.slot < h.slots.size()) {
+                ItemStack now = h.getSlot(pendingBuy.slot).getStack();
+                Lot again = parseLot(now, pendingBuy.slot, pendingBuy.page, true);
+                if (again == null || again.price != pendingBuy.price || !again.name.equalsIgnoreCase(pendingBuy.name)) {
+                    finishBuy(Result.CONFIRMED);
+                    return;
+                }
+            }
+        } else if (client.currentScreen == null && confirmClicked) {
+            finishBuy(Result.CONFIRMED);
+            return;
+        }
+        if (++changeTicks > 16) finishBuy(Result.REJECTED);
+    }
+
+    private void tickConfirmWait(MinecraftClient client) {
+        if (!(client.currentScreen instanceof HandledScreen<?> hs)) {
+            finishBuy(confirmClicked ? Result.CONFIRMED : Result.FAILED);
+            return;
+        }
+        if (isAuction(hs.getScreenHandler())) {
+            finishBuy(confirmClicked ? Result.CONFIRMED : Result.FAILED);
+            return;
+        }
+        if (++changeTicks > 10) {
+            client.player.closeHandledScreen();
+            finishBuy(confirmClicked ? Result.CONFIRMED : Result.FAILED);
+        }
+    }
+
+    private int findConfirmSlot(ScreenHandler h) {
+        int fallback = -1;
+        int n = Math.min(CONTAINER_SLOTS, h.slots.size());
+        for (int i = 0; i < n; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (st.isEmpty()) continue;
+            String t = (st.getName().getString() + " " + loreText(st)).toLowerCase(Locale.ROOT);
+            if (t.contains("подтверд") || t.contains("принять") || t.contains("confirm")) return i;
+            if (t.contains("купить") && !t.contains("нажмите, чтобы купить") && fallback < 0) fallback = i;
+        }
+        return fallback;
+    }
+
+    // ===== База лотов / цены =====
+
+    private void addMarket(Lot lot) {
+        statsCache = null;
+        statsByKey = null;
+        version++;
+        String key = lot.key();
+        Integer idx = marketIndex.get(key);
+        if (idx != null && idx < market.size()) {
+            market.set(idx, lot);
+            return;
+        }
+        if (market.size() >= MAX_MARKET) {
+            int oldest = 0;
+            for (int i = 1; i < market.size(); i++) {
+                if (market.get(i).time < market.get(oldest).time) oldest = i;
+            }
+            Lot removed = market.remove(oldest);
+            marketIndex.remove(removed.key());
+            rebuildIndex();
+        }
+        marketIndex.put(key, market.size());
+        market.add(lot);
+    }
+
+    private void rebuildIndex() {
+        marketIndex.clear();
+        for (int i = 0; i < market.size(); i++) marketIndex.put(market.get(i).key(), i);
+    }
+
+    /** Сводка цен по предметам (кэшируется до изменения базы). */
+    public List<Stat> priceStats() {
+        if (statsCache != null) return statsCache;
+        Map<String, List<Long>> prices = new LinkedHashMap<>();
+        Map<String, String> names = new LinkedHashMap<>();
+        Map<String, String> itemIds = new LinkedHashMap<>();
+        Map<String, String> cats = new LinkedHashMap<>();
+        for (Lot l : market) {
+            String k = norm(l.name);
+            prices.computeIfAbsent(k, x -> new ArrayList<>()).add(l.price);
+            names.putIfAbsent(k, l.name);
+            itemIds.putIfAbsent(k, l.itemId);
+            if (l.category != null && !l.category.isEmpty()) cats.put(k, l.category);
+        }
+        Map<String, Stat> map = new LinkedHashMap<>();
+        for (Map.Entry<String, List<Long>> e : prices.entrySet()) {
+            String k = e.getKey();
+            List<Long> all = e.getValue();
+            all.sort(Long::compare);
+            List<Long> sane = new ArrayList<>();
+            for (long p : all) if (p > 0 && p < 10_000_000_000_000L) sane.add(p);   // без тролль-лотов 10^13+
+            List<Long> use = sane.isEmpty() ? all : sane;
+            Stat s = new Stat();
+            s.name = names.get(k);
+            s.itemId = itemIds.get(k);
+            s.category = cats.getOrDefault(k, "");
+            s.count = use.size();
+            s.min = use.isEmpty() ? 0 : use.get(0);
+            s.max = use.isEmpty() ? 0 : use.get(use.size() - 1);
+            long sum = 0;
+            for (long p : use) sum += p;
+            s.sum = sum;
+            s.median = use.isEmpty() ? 0 : use.get((use.size() - 1) / 2);   // нижняя медиана
+            map.put(k, s);
+        }
+        statsByKey = map;
+        statsCache = new ArrayList<>(map.values());
+        return statsCache;
+    }
+
+    public Stat statFor(String name) {
+        priceStats();
+        return statsByKey == null ? null : statsByKey.get(norm(name));
+    }
+
+    public void clearMarket() {
+        market.clear();
+        marketIndex.clear();
+        statsCache = null;
+        statsByKey = null;
+        cats.clear();
+        catIndex = -1;
+        currentCat = "";
+        version++;
+    }
+
+    public boolean exportLots() {
+        try {
+            StringBuilder sb = new StringBuilder("=== Лоты аукциона (" + market.size() + ") ===\n");
+            for (Lot l : market) {
+                sb.append(l.name).append(" | ").append(l.price).append(" | ").append(l.seller).append(" | ").append(l.expires).append('\n');
+            }
+            sb.append("\n=== Мои лоты (").append(myLots.size()).append(") ===\n");
+            for (Lot l : myLots) {
+                sb.append(l.name).append(" | ").append(l.price).append(" | ").append(l.expires).append('\n');
+            }
+            Files.writeString(FabricLoader.getInstance().getConfigDir().resolve("auctionbot_lots.txt"), sb.toString(), StandardCharsets.UTF_8);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    // ===== Сохранение / загрузка =====
+
+    private Path file() {
+        return FabricLoader.getInstance().getConfigDir().resolve("auctionbot.json");
+    }
+
+    public void save() {
+        try {
+            JsonObject root = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (Entry e : entries) {
+                JsonObject o = new JsonObject();
+                o.addProperty("name", e.name);
+                o.addProperty("itemId", e.itemId == null ? "" : e.itemId);
+                o.addProperty("maxPrice", e.maxPrice);
+                o.addProperty("enabled", e.enabled);
+                o.addProperty("bought", e.bought);
+                o.addProperty("spent", e.spent);
+                arr.add(o);
+            }
+            root.add("entries", arr);
+            JsonObject s = new JsonObject();
+            s.addProperty("scansDone", scansDone);
+            s.addProperty("pagesSeen", pagesSeen);
+            s.addProperty("lotsSeen", lotsSeen);
+            s.addProperty("bought", bought);
+            s.addProperty("spent", spent);
+            s.addProperty("foundSim", foundSim);
+            root.add("stats", s);
+            JsonArray h = new JsonArray();
+            for (Hist x : history) {
+                JsonObject o = new JsonObject();
+                o.addProperty("time", x.time);
+                o.addProperty("type", x.type);
+                o.addProperty("name", x.name);
+                o.addProperty("price", x.price);
+                o.addProperty("text", x.text);
+                h.add(o);
+            }
+            root.add("history", h);
+            Files.writeString(file(), GSON.toJson(root), StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+        }
+    }
+
+    public void load() {
+        Path p = file();
+        if (!Files.isRegularFile(p)) return;
+        try {
+            JsonObject root = JsonParser.parseString(Files.readString(p, StandardCharsets.UTF_8)).getAsJsonObject();
+            List<Entry> newEntries = new ArrayList<>();
+            if (root.has("entries") && root.get("entries").isJsonArray()) {
+                for (JsonElement el : root.getAsJsonArray("entries")) {
+                    if (!el.isJsonObject()) continue;
+                    JsonObject o = el.getAsJsonObject();
+                    if (!o.has("name") || !o.get("name").isJsonPrimitive()) continue;
+                    Entry e = new Entry(o.get("name").getAsString(),
+                            o.has("itemId") && o.get("itemId").isJsonPrimitive() ? o.get("itemId").getAsString() : "",
+                            o.has("maxPrice") && o.get("maxPrice").isJsonPrimitive() ? o.get("maxPrice").getAsLong() : 0);
+                    e.enabled = !o.has("enabled") || o.get("enabled").getAsBoolean();
+                    e.bought = o.has("bought") && o.get("bought").isJsonPrimitive() ? o.get("bought").getAsInt() : 0;
+                    e.spent = o.has("spent") && o.get("spent").isJsonPrimitive() ? o.get("spent").getAsLong() : 0;
+                    newEntries.add(e);
+                }
+            }
+            if (root.has("stats") && root.get("stats").isJsonObject()) {
+                JsonObject s = root.getAsJsonObject("stats");
+                scansDone = s.has("scansDone") ? s.get("scansDone").getAsInt() : 0;
+                pagesSeen = s.has("pagesSeen") ? s.get("pagesSeen").getAsInt() : 0;
+                lotsSeen = s.has("lotsSeen") ? s.get("lotsSeen").getAsInt() : 0;
+                bought = s.has("bought") ? s.get("bought").getAsInt() : 0;
+                spent = s.has("spent") ? s.get("spent").getAsLong() : 0;
+                foundSim = s.has("foundSim") ? s.get("foundSim").getAsInt() : 0;
+            }
+            List<Hist> newHistory = new ArrayList<>();
+            if (root.has("history") && root.get("history").isJsonArray()) {
+                for (JsonElement el : root.getAsJsonArray("history")) {
+                    if (!el.isJsonObject()) continue;
+                    JsonObject o = el.getAsJsonObject();
+                    Hist x = new Hist();
+                    x.time = o.has("time") ? o.get("time").getAsLong() : 0;
+                    x.type = o.has("type") ? o.get("type").getAsString() : "";
+                    x.name = o.has("name") ? o.get("name").getAsString() : "";
+                    x.price = o.has("price") ? o.get("price").getAsLong() : 0;
+                    x.text = o.has("text") ? o.get("text").getAsString() : "";
+                    newHistory.add(x);
+                }
+            }
+            entries.clear();
+            entries.addAll(newEntries);
+            history.clear();
+            history.addAll(newHistory);
+        } catch (RuntimeException | IOException ignored) {
+        }
+    }
+}
